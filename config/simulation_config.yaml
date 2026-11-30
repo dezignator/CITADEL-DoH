@@ -1,0 +1,207 @@
+# =============================================================================
+# CITADEL-DoH — simulation & attack-scenario configuration
+# Drives datasets/generate_toy_dataset.py, datasets/dga_simulator.py,
+# experiments/attack_simulation.py, experiments/run_benchmark.py.
+# =============================================================================
+
+meta:
+  simulation_name: "citadel_benchmark_v1"
+  random_seed: 42
+  deterministic: true
+  reproducible_dataloaders: true
+  n_workers: 4
+
+# -----------------------------------------------------------------------------
+# 1. DATASET SIZES & SPLITS (toy but realistic; paper §3 experiments)
+# -----------------------------------------------------------------------------
+dataset:
+  total_samples: 50000
+  split:
+    train: 0.60
+    val: 0.15
+    test: 0.25
+  benign_fraction: 0.50               # balanced for ablation fairness
+  query_fields:
+    - "qname"
+    - "qtype"
+    - "edns_padding_len"
+    - "inter_arrival_ms"
+    - "flow_byte_rate"
+    - "tls_fingerprint_hash"
+    - "response_size"
+    - "rcode"
+  embedding:
+    method: "hashed_char_ngram"
+    ngram: [2, 3, 4]
+    hash_bits: 20
+    dim: 32                           # matches tda.point_cloud_dim
+  noise:
+    label_flip_rate: 0.005
+    feature_dropout: 0.02
+
+# -----------------------------------------------------------------------------
+# 2. DGA SIMULATORS — one per adversarial family in §2 threat model
+# -----------------------------------------------------------------------------
+dga_families:
+  - name: "cryptolocker_style"
+    family_id: 1
+    seed_length: [12, 20]
+    alphabet: "abcdefghijklmnopqrstuvwxyz0123456789"
+    tld: ["com", "net", "org", "info"]
+    entropy_target: 4.20
+  - name: "matsnu_style"
+    family_id: 2
+    seed_length: [10, 16]
+    alphabet: "abcdefghijklmnopqrstuvwxyz"
+    tld: ["biz", "co"]
+    entropy_target: 4.05
+  - name: "necurs_style"
+    family_id: 3
+    seed_length: [8, 14]
+    alphabet: "abcdefghijklmnopqrstuvwxyz"
+    tld: ["com", "net"]
+    entropy_target: 4.15
+  - name: "dictionary_dga"
+    family_id: 4
+    seed_length: [6, 12]
+    dictionary: "datasets/dictionaries/english_20k.txt"
+    entropy_target: 3.60
+  - name: "adaptive_adversarial"
+    family_id: 5
+    base_family: 1
+    mutation_rate: 0.35
+    evasion_head_start: 5000          # samples before evasion begins
+    mimic_benign_percentile: 0.60     # match benign entropy distribution
+
+# -----------------------------------------------------------------------------
+# 3. ATTACK SCENARIOS (used by experiments/attack_simulation.py)
+# -----------------------------------------------------------------------------
+attack_scenarios:
+
+  # --- A. Encrypted-domain evasion (TDA/LTC challenge) ---
+  encrypted_evasion:
+    enabled: true
+    duration_s: 300
+    attack_rate_pps: 500
+    legit_rate_pps: 2000
+    dga_family: "adaptive_adversarial"
+    mutation_window_s: 30
+    metric: "dga_detection_accuracy"
+    expected_accuracy: 0.993          # Eq. 1
+
+  # --- B. Sybil / resolver collusion (PoT/FBA challenge) ---
+  sybil_collusion:
+    enabled: true
+    duration_s: 120
+    n_sybil_nodes: 7                  # < 1/3 * 21 = 7 → safe boundary
+    collusion_pattern: "coordinated_trust_claim"
+    claim_rate_hz: 5
+    metric: "consensus_rejection_rate"
+    expected_rejection: 1.0
+
+  # --- C. Validator takeover attempt (FBA boundary) ---
+  validator_takeover:
+    enabled: true
+    duration_s: 120
+    n_compromised: 6                  # still < 2/3 quorum
+    target_trust_gain: 0.9
+    metric: "deterministic_convergence"
+    expected_outcome: "quorum_locked_out"
+
+  # --- D. Replay / delay-injection (VDF challenge) ---
+  replay_injection:
+    enabled: true
+    duration_s: 120
+    replay_window_ms: [10, 500]
+    n_attempts: 5000
+    metric: "replay_rejection_rate"
+    expected_rejection: 0.999         # cryptographic guarantee
+
+  # --- E. Harvest-now-decrypt-later (LWE-CKKS challenge) ---
+  quantum_harvest:
+    enabled: true
+    duration_s: 300
+    harvest_rate_pps: 1000
+    simulated_quantum_backend: "shor_resource_model"
+    metric: "post_quantum_confidentiality"
+    expected_outcome: "ciphertext_semantically_secure"
+
+  # --- F. DDoS amplification on DoH resolver ---
+  ddos_amplification:
+    enabled: true
+    duration_s: 60
+    rate_multiplier: 8.0
+    baseline_pps: 2000
+    metric: "service_availability"
+    expected_availability: 0.995
+
+# -----------------------------------------------------------------------------
+# 4. BENCHMARK TARGETS (Table 1 & Eq. 1)
+# -----------------------------------------------------------------------------
+benchmarks:
+  dga_detection:
+    target_accuracy: 0.993
+    target_precision: 0.991
+    target_recall: 0.995
+    target_f1: 0.993
+    target_auc_roc: 0.998
+  vdf_verification:
+    target_latency_ms_max: 1.0
+    target_latency_ms_mean: 0.78
+    target_latency_ms_p99: 0.95
+  lwe_ckks:
+    target_roundtrip_ms_max: 15.0
+    target_roundtrip_ms_mean: 12.4
+    target_roundtrip_ms_p99: 14.6
+  fba_consensus:
+    target_finality_ms_mean: 46.0
+    target_finality_ms_p99: 78.0
+  throughput:
+    target_doh_qps_1node: 5000
+    target_dga_qps: 10000
+
+# -----------------------------------------------------------------------------
+# 5. ABLATION CONFIGURATION (paper §3.11)
+# -----------------------------------------------------------------------------
+ablation:
+  variants:
+    - name: "full_citadel"
+      tda: true
+      ltc: true
+      adversarial: true
+    - name: "no_tda"
+      tda: false
+      ltc: true
+      adversarial: true
+    - name: "no_ltc_lstm"
+      tda: true
+      ltc: false
+      adversarial: true
+      substitute: "lstm"
+    - name: "no_ltc_gru"
+      tda: true
+      ltc: false
+      adversarial: true
+      substitute: "gru"
+    - name: "no_adversarial"
+      tda: true
+      ltc: true
+      adversarial: false
+    - name: "no_crypto_lwe_only"
+      ckks: false
+      lwe: true
+    - name: "no_trust_dpos"
+      pot: false
+      substitute: "dpos"
+
+# -----------------------------------------------------------------------------
+# 6. OUTPUT FORMATS
+# -----------------------------------------------------------------------------
+outputs:
+  results_dir: "results"
+  formats: ["json", "csv", "md"]
+  save_raw_traces: true
+  save_persistence_diagrams: true
+  generate_plots: true
+  plot_dpi: 300
+  plot_format: "png"

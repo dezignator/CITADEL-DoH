@@ -434,4 +434,151 @@ class DNSMessage:
 
         additional: List[DNSResourceRecord] = []
         for _ in range(header.arcount):
-            rr
+            rr, offset = DNSResourceRecord.parse(data, offset)
+            additional.append(rr)
+
+        if offset != len(data):
+            _log.warning(
+                "DNSMessage.parse: %d trailing bytes after parse (offset=%d, len=%d)",
+                len(data) - offset, offset, len(data),
+            )
+
+        return cls(
+            header=header,
+            questions=questions,
+            answers=answers,
+            authority=authority,
+            additional=additional,
+        )
+
+    def to_bytes(self) -> bytes:
+        # Sync counts with actual list lengths before encoding
+        self.header.qdcount = len(self.questions)
+        self.header.ancount = len(self.answers)
+        self.header.nscount = len(self.authority)
+        self.header.arcount = len(self.additional)
+
+        out = bytearray(self.header.to_bytes())
+        for q in self.questions:
+            out.extend(q.to_bytes())
+        for rr in self.answers:
+            out.extend(rr.to_bytes())
+        for rr in self.authority:
+            out.extend(rr.to_bytes())
+        for rr in self.additional:
+            out.extend(rr.to_bytes())
+        return bytes(out)
+
+    @property
+    def qname(self) -> Optional[str]:
+        return self.questions[0].qname if self.questions else None
+
+    @property
+    def qtype(self) -> Optional[int]:
+        return self.questions[0].qtype if self.questions else None
+
+    def __repr__(self) -> str:
+        return (
+            f"DNSMessage({self.header!r}, "
+            f"q={[q.qname for q in self.questions]}, "
+            f"a={len(self.answers)} answers)"
+        )
+
+
+# =============================================================================
+# Convenience builders
+# =============================================================================
+
+def build_query(
+    qname: str,
+    qtype: int = QTYPE_A,
+    qid: Optional[int] = None,
+    rd: bool = True,
+) -> bytes:
+    """Build a standard DNS query message.
+
+    Parameters
+    ----------
+    qname
+        Domain name to query.
+    qtype
+        Query type (A, AAAA, MX, …).
+    qid
+        Transaction ID; ``None`` → random 16-bit value.
+    rd
+        Recursion Desired flag (RFC 1035 §4.1.1).
+    """
+    header = DNSHeader(
+        id=qid if qid is not None else secrets.randbelow(0x10000),
+        qr=0, opcode=0, aa=0, tc=0, rd=1 if rd else 0, ra=0,
+        z=0, rcode=RCODE_NOERROR, qdcount=1,
+    )
+    question = DNSQuestion(qname=qname, qtype=qtype, qclass=QCLASS_IN)
+    return DNSMessage(header=header, questions=[question]).to_bytes()
+
+
+def build_a_response(
+    query: DNSMessage,
+    ip: str = "192.0.2.1",
+    ttl: int = 300,
+    rcode: int = RCODE_NOERROR,
+) -> DNSMessage:
+    """Build a minimal A-record response for a query.
+
+    If ``rcode != RCODE_NOERROR``, no answer is added — matching the
+    RFC 1035 §4.1.1 semantics that non-NOERROR responses may have
+    ``ancount = 0``.
+    """
+    if not query.questions:
+        raise DNSEncodeError("cannot build response for query with no questions")
+    q = query.questions[0]
+
+    header = DNSHeader(
+        id=query.header.id,
+        qr=1,
+        opcode=query.header.opcode,
+        aa=1,
+        tc=0,
+        rd=query.header.rd,
+        ra=1,
+        z=0,
+        rcode=rcode,
+        qdcount=1,
+        ancount=1 if rcode == RCODE_NOERROR else 0,
+    )
+
+    answers: List[DNSResourceRecord] = []
+    if rcode == RCODE_NOERROR:
+        try:
+            ip_bytes = bytes(int(b) for b in ip.split("."))
+        except Exception as exc:
+            raise DNSEncodeError(f"invalid IPv4 address: {ip!r}") from exc
+        if len(ip_bytes) != 4:
+            raise DNSEncodeError(f"IPv4 must be 4 octets, got {len(ip_bytes)}")
+        answers.append(
+            DNSResourceRecord(
+                name=q.qname, rtype=QTYPE_A, rclass=QCLASS_IN,
+                ttl=ttl, rdata=ip_bytes,
+            )
+        )
+    return DNSMessage(header=header, questions=[q], answers=answers)
+
+
+# =============================================================================
+# Self-check
+# =============================================================================
+
+if __name__ == "__main__":  # pragma: no cover
+    import logging as _logging
+    _logging.basicConfig(level=_logging.INFO)
+
+    wire = build_query("example.com", qtype=QTYPE_A, qid=0xBEEF)
+    msg = DNSMessage.parse(wire)
+    print(f"[query] {msg}")
+    print(f"  qname={msg.qname}, qtype={msg.qtype}, qid=0x{msg.header.id:04x}")
+
+    response = build_a_response(msg, ip="198.51.100.42", ttl=42)
+    rwire = response.to_bytes()
+    rmsg = DNSMessage.parse(rwire)
+    print(f"[response] {rmsg}")
+    print(f"  answer IPv4 = {rmsg.answers[0].parse_a_record()}")

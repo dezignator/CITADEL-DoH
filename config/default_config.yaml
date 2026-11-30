@@ -1,0 +1,176 @@
+# =============================================================================
+# CITADEL-DoH — master configuration
+# Every parameter below is traceable to a paper section / equation.
+# Downstream modules import this file through src/utils/config_loader.py.
+# =============================================================================
+
+meta:
+  project: CITADEL-DoH
+  version: "1.0.0"
+  schema_version: 1
+  paper_ref: "Ali & Chen — Quantum-Enhanced Autonomous DNS over HTTPS Security"
+  random_seed: 42                     # deterministic across all experiments
+
+# -----------------------------------------------------------------------------
+# 1. HYBRID LWE-CKKS  (Eq. 16, Eq. 17)
+# -----------------------------------------------------------------------------
+crypto:
+  lwe:
+    n: 1024                           # secret/lattice dimension (paper-scale)
+    m: 1024                           # number of samples per ciphertext row
+    q_bits: 20                        # modulus q = 2^20
+    q: 1048576
+    sigma: 3.2                        # Gaussian error std dev (He standard)
+    plaintext_modulus_bits: 1         # floor(q/2) * m encoding (Eq. 16)
+    sampler: "discrete_gaussian"      # CDT-based, see src/crypto/lwe_ckks.py
+    key_distribution: "ternary"       # s ∈ {-1,0,1}^n, {-1,0,1} prob = 1/4,1/2,1/4
+  ckks:
+    poly_modulus_degree: 8192         # N in Z[X]/(X^N + 1)
+    coeff_modulus_bits: [60, 40, 40, 60]
+    scale_bits: 40                    # Δ in Eq. 17
+    scale: 1099511627776              # 2^40
+    galois_steps: [1, 3, 5]           # rotation keys for homomorphic eval
+  hybrid:
+    mode: "lwe_wrap_ckks"             # LWE-sealed session key wraps CKKS ct
+    target_roundtrip_ms: 15.0         # Table 1 claim: < 15 ms
+    fallback_backend: "numpy_toy"     # used when tenseal/pyfhel unavailable
+    prefer_backend: "tenseal"         # try tenseal → pyfhel → numpy_toy
+    kdf: "HKDF-SHA256"                # derives symmetric session key
+    session_key_bits: 256
+
+# -----------------------------------------------------------------------------
+# 2. PROOF-OF-TRUST (PoT) + FBA  (Eq. 9, Eq. 10, Eq. 11)
+# -----------------------------------------------------------------------------
+trust:
+  n_resolvers: 21                     # n in Eq. 10
+  fba_quorum: 0.6667                  # |Q| / n ≥ 2/3 (Eq. 10)
+  min_quorum_absolute: 14             # ceil(2n/3) = 14 for n = 21
+  bls:
+    curve: "BLS12-381"                # g1, g2, g_T pairing (Eq. 9-10)
+    hash_to_curve: "SSWU"             # hash-to-curve spec
+    signature_scheme: "aggregate"     # pop = proof-of-possession enabled
+  trust_dynamics:                     # Eq. 11
+    alpha: 0.7                        # decay toward historical trust
+    beta: 2.0                         # Gaussian-kernel bandwidth
+    kernel: "gaussian"
+    update_interval_ms: 500
+    min_trust_threshold: 0.4
+    max_trust: 1.0
+  sybil_simulation:
+    adversary_fraction_max: 0.34      # < 1/3 required for FBA safety
+    delegation_manipulation: true
+    voting_power_distortion: true
+
+# -----------------------------------------------------------------------------
+# 3. FPGA-ACCELERATED VDF  (Eq. 12, Eq. 13, Eq. 14, Eq. 15)
+# -----------------------------------------------------------------------------
+vdf:
+  delay_T_log2: 20                    # T = 2^20 sequential squarings
+  pipeline_depth_k: 16                # k in t_latency = ceil(T/k) * t_clk
+  clk_ns: 5.0                         # 200 MHz target FPGA
+  target_latency_ms: 1.0              # Table 1 claim: < 1 ms
+  modulus_bits: 2048                  # RSA-style N for Wesolowski VDF
+  prime_security_bits: 128            # challenge prime l
+  fpga:
+    device: "xilinx_alveo_u250"
+    montgomery_multipliers: 32
+    bram_dsp_budget: 0.72             # fraction of FPGA resources
+    enable_cohomology_model: true     # Eq. 15 Grothendieck-style reformulation
+
+# -----------------------------------------------------------------------------
+# 4. TOPOLOGICAL DATA ANALYSIS  (Eq. 2, Eq. 3, Eq. 4, Eq. 5, Eq. 6)
+# -----------------------------------------------------------------------------
+tda:
+  point_cloud_dim: 32                 # R^d for DNS feature embedding
+  max_homology_dim: 2                 # H_0, H_1, H_2
+  ripser_maxdim: 2
+  epsilon_grid:
+    start: 0.05
+    stop: 1.50
+    num: 100
+  wasserstein_p: 2                    # Eq. 6
+  baseline_path: "datasets/benign_baseline.npz"
+  anomaly_threshold_sigma: 3.0
+  sheaf:
+    enable: true
+    stratification_dim: 2             # Zariski-open U ⊂ R^d
+    ideal_sheaf: "benign"             # I_benign in Eq. 2
+    perverse_score: true              # Eq. 3
+
+# -----------------------------------------------------------------------------
+# 5. LIQUID TIME-CONSTANT NETWORKS  (Eq. 7, Eq. 8)
+# -----------------------------------------------------------------------------
+ltc:
+  input_dim: 32
+  hidden_size: 128
+  num_layers: 2
+  tau_init: 0.5                       # softplus-initialised time constant
+  tau_min: 0.01
+  tau_max: 10.0
+  activation: "sigmoid"               # σ in Eq. 7
+  ode_solver: "dopri5"
+  adjoint_method: "adjoint"           # Eq. 8
+  rtol: 1e-5
+  atol: 1e-7
+  training:
+    epochs: 60
+    batch_size: 256
+    learning_rate: 0.002
+    weight_decay: 1e-4
+    scheduler: "cosine"
+    early_stopping_patience: 8
+  inference:
+    window_ms: 1000
+    stride_ms: 100
+
+# -----------------------------------------------------------------------------
+# 6. ADVERSARIAL TRAINING  (Eq. 18, Eq. 19)
+# -----------------------------------------------------------------------------
+adversarial:
+  epsilon: 0.03                       # L_inf budget (Eq. 18)
+  pgd_steps: 10
+  sb:
+    enabled: true                     # Simulated Bifurcation (Eq. 19)
+    steps: 100
+    dt: 0.05
+    a0: 1.0
+    c0: 0.5
+  qaoa:
+    p_layers: 4                       # interaction matrix J_ij source
+    mixer: "x"
+    optimizer: "cobyla"
+    backend: "statevector_sim"
+
+# -----------------------------------------------------------------------------
+# 7. INTEGRATED SYSTEM
+# -----------------------------------------------------------------------------
+system:
+  ensemble:
+    weights:
+      tda: 0.45
+      ltc: 0.35
+      adversarial: 0.20
+    calibration: "temperature"
+    target_accuracy: 0.993            # Eq. 1 / Table 1
+  dga_detection:
+    threshold: 0.5
+    rolling_window_s: 60
+  logging:
+    level: "INFO"
+    log_dir: "logs"
+    rotate_mb: 50
+    retention_days: 30
+
+# -----------------------------------------------------------------------------
+# 8. DoH ENDPOINTS (used by src/dns/*)
+# -----------------------------------------------------------------------------
+dns:
+  listen_host: "127.0.0.1"
+  listen_port: 8443
+  upstream_resolver: "127.0.0.1:8053"
+  tls:
+    cert_path: "certs/doh_cert.pem"
+    key_path: "certs/doh_key.pem"
+    min_version: "TLS1_3"
+  query_timeout_ms: 500
+  cache_ttl_s: 300

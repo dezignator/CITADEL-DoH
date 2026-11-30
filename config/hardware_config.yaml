@@ -1,0 +1,145 @@
+# =============================================================================
+# CITADEL-DoH — hardware & deployment environment
+# Used by src/crypto/fpga_accelerator.py, experiments/hardware_simulation.py,
+# and by the latency models in Eq. 14.
+# =============================================================================
+
+meta:
+  hardware_profile: "reference_workstation"
+  created_for: "reproducible paper benchmarks"
+  notes: >
+    Latency targets are enforced by a cycle-accurate model when no physical
+    FPGA is attached. Set CITADEL_FPGA=1 and FPGA_BITSTREAM=<path> to enable
+    real hardware execution.
+
+# -----------------------------------------------------------------------------
+# 1. FPGA SUBSYSTEM  (Eq. 14 — t_latency = ceil(T/k) * t_clk)
+# -----------------------------------------------------------------------------
+fpga:
+  vendor: "xilinx"
+  device: "alveo_u250"
+  part_number: "xcu250-figd2104-2L-e"
+  clock_mhz: 200.0
+  clock_ns: 5.0
+  # Data-movement assumptions
+  pcie_gen: 4
+  pcie_lanes: 16
+  host_to_device_bw_gbps: 16.0
+  device_to_host_bw_gbps: 16.0
+  # Arithmetic units
+  montgomery_multipliers: 32
+  dsp_slices_used: 4096
+  bram_kb_used: 2400
+  # Montgomery / modular-arithmetic parameters
+  modulus_bits: 2048
+  montgomery_radix: 64
+  # Pipeline configuration (k in Eq. 14)
+  pipeline_depths_allowed: [1, 2, 4, 8, 16, 32, 64]
+  default_pipeline_depth: 16
+  # Simulated utilization budget
+  resource_budget:
+    lut_pct: 0.68
+    ff_pct: 0.55
+    dsp_pct: 0.72
+    bram_pct: 0.61
+  # Fallback behaviour
+  sim_mode_when_absent: "cycle_accurate"
+  assert_latency_bound_ms: 1.0
+
+# -----------------------------------------------------------------------------
+# 2. HOST CPU  (used by TDA/LTC, LWE on CPU)
+# -----------------------------------------------------------------------------
+cpu:
+  arch: "x86_64"
+  min_cores: 8
+  recommended_cores: 16
+  base_clock_ghz: 3.0
+  turbo_ghz: 4.5
+  simd: ["AVX2", "AVX-512"]
+  cache_l3_mb: 32
+  ram_gb_min: 16
+  ram_gb_recommended: 64
+  # CPU-pinned threads
+  threads:
+    tda: 8
+    lwe_encrypt: 4
+    lwe_decrypt: 4
+    bls_sign_verify: 2
+
+# -----------------------------------------------------------------------------
+# 3. GPU (optional, accelerates LTC and adversarial training)
+# -----------------------------------------------------------------------------
+gpu:
+  required: false
+  vendor: "nvidia"
+  model: "A100"                   # or RTX 4090 for development
+  vram_gb: 40
+  cuda_version: "12.1"
+  cudnn_version: "8.9"
+  torch_precision: "fp32"         # NO mixed precision — numerical stability
+  fallback: "cpu"
+
+# -----------------------------------------------------------------------------
+# 4. NETWORK (DoH loopback benchmarking)
+# -----------------------------------------------------------------------------
+network:
+  loopback: true
+  mtu_bytes: 9000
+  expected_rtt_us: 80
+  jitter_us: 15
+  packet_loss_pct: 0.0
+  tls_handshake_ms_target: 25
+  quic_available: false
+
+# -----------------------------------------------------------------------------
+# 5. STORAGE
+# -----------------------------------------------------------------------------
+storage:
+  dataset_dir: "datasets"
+  results_dir: "results"
+  logs_dir: "logs"
+  checkpoints_dir: "checkpoints"
+  min_free_gb: 20
+  ssd_required: true
+  sequential_read_gbps: 3.5
+  sequential_write_gbps: 2.8
+
+# -----------------------------------------------------------------------------
+# 6. OPERATING-SYSTEM / RUNTIME
+# -----------------------------------------------------------------------------
+runtime:
+  os: ["Ubuntu 22.04 LTS", "Debian 12"]
+  python: "3.10"
+  kernel_min: "5.15"
+  cuda_driver_min: "535.54"
+  xilinx_runtime_version: "2.16"
+  docker_image: "citadel-doh/runtime:1.0.0"
+
+# -----------------------------------------------------------------------------
+# 7. LATENCY BUDGETS (per-query end-to-end, ms)
+# -----------------------------------------------------------------------------
+latency_budget_ms:
+  dns_parse: 0.20
+  lwe_encrypt: 3.10
+  ckks_encrypt: 4.80
+  ckks_decrypt: 4.50
+  vdf_evaluate: 0.55            # FPGA-assisted; goal < 1
+  vdf_verify: 0.78              # Table 1 headline
+  tda_score: 0.90
+  ltc_inference: 0.85
+  fba_consensus: 46.0           # asynchronous, amortised
+  tls_overhead: 0.60
+  total_target_e2e: 14.60       # < 15 ms (Table 1)
+  headroom_ms: 0.40
+
+# -----------------------------------------------------------------------------
+# 8. FAILURE / DEGRADATION MODES
+# -----------------------------------------------------------------------------
+degradation:
+  on_fpga_unavailable: "cycle_accurate_sim"
+  on_tenseal_unavailable: "numpy_toy_ckks"
+  on_gpu_unavailable: "cpu_ltc"
+  on_tda_timeout_ms: 5.0
+  on_ltc_timeout_ms: 5.0
+  escalate_to_human_review: false
+  log_all_fallbacks: true

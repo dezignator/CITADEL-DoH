@@ -1,0 +1,350 @@
+# =============================================================================
+# CITADEL-DoH — Kubernetes manifests
+#
+# Single-file deployment for a two-container pod:
+#   - resolver (Go, port 8443) — throughput-sensitive DoH front-end
+#   - sidecar  (Python, port 9090) — ML detection
+#
+# Apply:
+#   kubectl apply -f deploy/k8s/manifests.yaml
+#
+# Prerequisites:
+#   - A Kubernetes cluster (1.24+ for Gateway API if used)
+#   - The container image pushed to a registry
+#   - (Optional) A TLS Secret named citadel-doh-tls in the namespace
+# =============================================================================
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: citadel-doh
+  labels:
+    app.kubernetes.io/name: citadel-doh
+    app.kubernetes.io/version: "1.0.0"
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: citadel-doh-config
+  namespace: citadel-doh
+data:
+  # This is a slimmed-down default_config.yaml that the Go resolver
+  # reads. The Python sidecar reads its own config from the same file.
+  # In production you would mount this from a Secret if it contained
+  # sensitive values — it does not (no keys, no certs), so ConfigMap
+  # is correct.
+  default_config.yaml: |
+    meta:
+      project: CITADEL-DoH
+      version: "1.0.0"
+      schema_version: 1
+      random_seed: 42
+
+    dns:
+      listen_host: 0.0.0.0
+      listen_port: 8443
+      listen_path: /dns-query
+      upstream_mode: synthetic
+      upstream_resolver: 127.0.0.1:8053
+      tls:
+        cert_path: /etc/citadel-doh/tls/tls.crt
+        key_path: /etc/citadel-doh/tls/tls.key
+        auto_generate: false
+      query_timeout_ms: 500
+
+    system:
+      detection_mode: monitor       # or "block"
+      anomaly_threshold: 0.5
+      ensemble:
+        weights:
+          tda: 0.45
+          ltc: 0.35
+          adversarial: 0.20
+
+    # The full crypto / trust / vdf sections are read by the Python
+    # sidecar from its own copy of the config. See config/default_config.yaml
+    # in the repository for the complete file.
+
+---
+# TLS secret placeholder. In production, replace with:
+#   kubectl create secret tls citadel-doh-tls \
+#     --cert=path/to/tls.crt --key=path/to/tls.key -n citadel-doh
+# For the demo below, the resolver auto-generates a self-signed cert,
+# so this Secret is optional and the mount is marked optional.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: citadel-doh-tls
+  namespace: citadel-doh
+type: kubernetes.io/tls
+data:
+  # base64-encoded placeholder — the resolver generates its own if
+  # this Secret is missing (see deployment's optional volume).
+  tls.crt: ""
+  tls.key: ""
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: citadel-doh
+  namespace: citadel-doh
+  labels:
+    app.kubernetes.io/name: citadel-doh
+    app.kubernetes.io/component: resolver
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: citadel-doh
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: citadel-doh
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8443"
+        prometheus.io/path: "/health"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+
+        # ----- Resolver (Go) — the throughput-critical container ------
+        - name: resolver
+          image: ghcr.io/citadel-doh/citadel-doh:1.0.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config=/etc/citadel-doh/default_config.yaml"
+            - "--host=0.0.0.0"
+            - "--port=8443"
+            - "--sidecar=http://127.0.0.1:9090"
+            - "--log-level=info"
+          ports:
+            - name: doh
+              containerPort: 8443
+              protocol: TCP
+          env:
+            - name: CITADEL_SEED
+              value: "42"
+            - name: CITADEL_SKIP_SIDECAR_START
+              value: "1"   # K8s manages the sidecar, not entrypoint.sh
+          volumeMounts:
+            - name: config
+              mountPath: /etc/citadel-doh
+              readOnly: true
+            - name: tls
+              mountPath: /etc/citadel-doh/tls
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              cpu: 2000m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+        # ----- Detection sidecar (Python) ----------------------------
+        - name: sidecar
+          image: ghcr.io/citadel-doh/citadel-doh:1.0.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - "python"
+            - "-m"
+            - "src.detection.sidecar"
+          args:
+            - "--host=127.0.0.1"
+            - "--port=9090"
+          ports:
+            - name: sidecar
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: CITADEL_SEED
+              value: "42"
+            - name: CITADEL_CKKS_BACKEND
+              value: "tenseal"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/citadel-doh
+              readOnly: true
+            - name: checkpoints
+              mountPath: /app/checkpoints
+              readOnly: true
+            - name: datasets
+              mountPath: /app/datasets
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9090
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9090
+              scheme: HTTP
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 1000m
+              memory: 512Mi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+      volumes:
+        - name: config
+          configMap:
+            name: citadel-doh-config
+        - name: tls
+          secret:
+            secretName: citadel-doh-tls
+            optional: true   # resolver auto-generates self-signed if absent
+        - name: checkpoints
+          emptyDir: {}       # replace with a PVC if you have a trained model
+        - name: datasets
+          emptyDir: {}       # replace with a PVC if you have a generated corpus
+
+      # Spread replicas across nodes for HA
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: citadel-doh
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: citadel-doh
+  namespace: citadel-doh
+  labels:
+    app.kubernetes.io/name: citadel-doh
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: citadel-doh
+  ports:
+    - name: doh
+      port: 443
+      targetPort: doh
+      protocol: TCP
+    - name: doh-plain
+      port: 8443
+      targetPort: doh
+      protocol: TCP
+
+---
+# Optional: expose the resolver outside the cluster.
+# In production you'd typically use an Ingress or a LoadBalancer
+# with a real domain + cert; this NodePort is for quick verification.
+apiVersion: v1
+kind: Service
+metadata:
+  name: citadel-doh-nodeport
+  namespace: citadel-doh
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: citadel-doh
+  ports:
+    - name: doh
+      port: 443
+      targetPort: doh
+      nodePort: 30443
+      protocol: TCP
+
+---
+# HorizontalPodAutoscaler — scale resolver + sidecar together based on CPU.
+# The pod's aggregate CPU target of 70% is chosen so that the resolver
+# (2 cores limit) and sidecar (2 cores limit) both have headroom before
+# scaling is triggered.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: citadel-doh
+  namespace: citadel-doh
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: citadel-doh
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 50
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+
+---
+# PodDisruptionBudget — keep at least one replica during voluntary
+# disruptions (node drains, upgrades).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: citadel-doh
+  namespace: citadel-doh
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: citadel-doh

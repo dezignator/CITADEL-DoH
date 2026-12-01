@@ -1,0 +1,252 @@
+
+---
+
+## File 44: `.github/workflows/ci.yml`
+
+**GitHub path:** `CITADEL-DoH/.github/workflows/ci.yml`
+
+```yaml
+# CITADEL-DoH continuous integration
+#
+# Runs on every push and pull-request. Three jobs:
+#   test     — pytest across the Python matrix (3.8, 3.9, 3.10, 3.11)
+#   bench    — quick benchmark + attack simulation (Python 3.11 only)
+#   docs     — validates that the docs build with no broken links
+#
+# All jobs share a pip cache keyed on requirements.txt's hash so
+# subsequent runs are ~4× faster.
+
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:  # allow manual trigger from the Actions UI
+
+# Cancel in-progress runs when a new commit is pushed to the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Force deterministic Python hashing so any accidental use of hash()
+  # in library code fails the same way across runs.
+  PYTHONHASHSEED: "0"
+  # Agg matplotlib backend is set in code, but this covers edge cases.
+  MPLBACKEND: Agg
+  # Shortens pytest output.
+  PYTEST_ADDOPTS: "--color=yes --durations=10"
+
+jobs:
+
+  # ===========================================================================
+  # Job 1: test — the pytest suite across Python versions
+  # ===========================================================================
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.9", "3.10", "3.11"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            setup.py
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libssl-dev
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify package structure
+        run: pytest tests/test_package_integrity.py -v
+
+      - name: Run full pytest suite
+        run: |
+          pytest tests/ -v \
+            --cov=src --cov=experiments --cov=datasets \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --junitxml=junit.xml
+
+      - name: Upload coverage artifact
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 14
+
+      - name: Upload JUnit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-py${{ matrix.python-version }}
+          path: junit.xml
+          retention-days: 7
+
+  # ===========================================================================
+  # Job 2: bench — quick end-to-end experiment reproduction
+  # ===========================================================================
+  bench:
+    name: benchmark + attack simulation
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    needs: [test]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Generate dataset (small)
+        run: |
+          python - <<'EOF'
+          import yaml
+          from pathlib import Path
+          cfg = yaml.safe_load(open("config/simulation_config.yaml"))
+          cfg["dataset"]["total_samples"] = 400
+          for fam in cfg["dga_families"]:
+              if fam["name"] == "adaptive_adversarial":
+                  fam["evasion_head_start"] = 40
+          if "replay_injection" in cfg["attack_scenarios"]:
+              cfg["attack_scenarios"]["replay_injection"]["n_attempts"] = 100
+          Path("config/simulation_ci.yaml").write_text(yaml.safe_dump(cfg))
+          EOF
+          python datasets/generate_toy_dataset.py \
+            --config config/simulation_ci.yaml \
+            --output datasets_ci \
+            --seed 42
+
+      - name: Quick benchmark
+        run: |
+          python experiments/run_benchmark.py \
+            --config config/simulation_ci.yaml \
+            --dataset-dir datasets_ci \
+            --output-dir results \
+            --quick --seed 42
+
+      - name: Attack simulation (scenarios A, B, D, E)
+        run: |
+          python experiments/attack_simulation.py \
+            --config config/simulation_ci.yaml \
+            --dataset-dir datasets_ci \
+            --output-dir results \
+            --quick --seed 42 \
+            --scenarios A,B,D,E
+
+      - name: Hardware simulation
+        run: |
+          python experiments/hardware_simulation.py \
+            --config config/hardware_config.yaml \
+            --output-dir results \
+            --quick
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/
+          retention-days: 14
+
+      - name: Verify expected artefacts exist
+        run: |
+          for f in results/benchmark.json \
+                   results/benchmark.md \
+                   results/attack_simulation.json \
+                   results/hardware_simulation.json; do
+            test -f "$f" || { echo "MISSING: $f"; exit 1; }
+          done
+          echo "All expected artefacts present."
+
+      - name: Print Table-1 summary
+        if: always()
+        run: |
+          python - <<'EOF'
+          import json
+          b = json.load(open("results/benchmark.json"))
+          ens = b["detection"]["metrics"]["ensemble"]
+          print(f"accuracy = {ens['accuracy']:.4f}")
+          print(f"F1       = {ens['f1']:.4f}")
+          print(f"AUC-ROC  = {ens['auc_roc']:.4f}")
+          print(f"VDF      = {b['vdf']['verify_latency_ms']:.4f} ms")
+          print(f"FBA      = {b['fba']['finality_mean_ms']:.2f} ms")
+          EOF
+
+  # ===========================================================================
+  # Job 3: docs — verify markdown links and lint the docs
+  # ===========================================================================
+  docs:
+    name: docs check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install linkchecker
+        run: pip install linkchecker==10.4.0
+
+      - name: Verify internal links resolve
+        run: |
+          # Only check .md files in docs/ and top-level README
+          # Use --no-warnings to fail on broken links but not on transient
+          # failures from external URLs (which we don't want to gate CI on).
+          linkchecker \
+            --no-warnings \
+            --check-extern=false \
+            docs/ README.md || {
+              echo "::error::Broken internal links detected";
+              exit 1;
+            }
+
+      - name: Verify every file in docs/ is referenced from README
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          readme = Path("README.md").read_text(encoding="utf-8")
+          missing = []
+          for doc in Path("docs").glob("*.md"):
+              if doc.name not in readme:
+                  missing.append(str(doc))
+          if missing:
+              print("Docs not referenced from README:")
+              for m in missing:
+                  print(f"  {m}")
+              exit(1)
+          print("All docs referenced from README.")
+          EOF

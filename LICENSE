@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 dezignator
+Copyright (c) 2024 Basharat Ali, Guihai Chen
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,20 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Additional notice:
+
+This software implements algorithms and methods described in:
+
+    Ali, Basharat and Chen, Guihai. "Quantum-Enhanced Autonomous DNS over
+    HTTPS Security (CITADEL-DoH)." State Key Laboratory of Novel Software
+    Technology, Nanjing University.
+
+Users of this software for academic or commercial purposes are requested
+(but not required) to cite the manuscript above.
+
+The cryptographic primitives (LWE, CKKS, BLS12-381, Wesolowski VDFs) are
+standard published constructions, individually governed by their respective
+academic citations as documented in the source files.

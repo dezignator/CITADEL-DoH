@@ -1,0 +1,382 @@
+# =============================================================================
+# CITADEL-DoH — continuous integration (multi-language)
+#
+# Jobs:
+#   python        — pytest across Python 3.8–3.11
+#   rust          — cargo test + clippy + build (uploads .a/.so artefacts)
+#   c             — gcc build + unit test (uploads .a/.so artefacts)
+#   go            — go test with both tag modes (needs rust + c artefacts)
+#   cross-validate— Rust↔Python and C↔Python equivalence (needs .so files)
+#   bench         — quick benchmark + attack simulation (Python 3.11 only)
+#   docs          — markdown link check
+#
+# Artefact flow:
+#   rust job       ──┐
+#                    ├─► go job              (links static libs via cgo)
+#   c job          ──┤
+#                    └─► cross-validate job  (loads .so via ctypes)
+#
+# The `python`, `bench`, and `docs` jobs are unchanged from the previous
+# CI revision — only the new language jobs and cross-validate are added.
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONHASHSEED: "0"
+  MPLBACKEND: Agg
+  PYTEST_ADDOPTS: "--color=yes --durations=10"
+  CARGO_TERM_COLOR: always
+
+jobs:
+
+  # ===========================================================================
+  # Existing Python job — unchanged
+  # ===========================================================================
+  python:
+    name: python (py${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.9", "3.10", "3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            setup.py
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libssl-dev
+      - name: Install Python package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Verify package structure
+        run: pytest tests/test_package_integrity.py -v
+      - name: Run pytest suite
+        run: |
+          pytest tests/ -v \
+            --cov=src --cov=experiments --cov=datasets \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --junitxml=junit.xml
+      - name: Upload coverage (3.11 only)
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 14
+      - name: Upload JUnit (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-py${{ matrix.python-version }}
+          path: junit.xml
+          retention-days: 7
+
+  # ===========================================================================
+  # Rust parser
+  # ===========================================================================
+  rust:
+    name: rust parser
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache cargo registry + build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/dns_parser/target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/dns_parser/Cargo.lock', 'rust/dns_parser/Cargo.toml') }}
+          restore-keys: |
+            rust-${{ runner.os }}-
+      - name: cargo fmt --check
+        working-directory: rust/dns_parser
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        working-directory: rust/dns_parser
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: rust/dns_parser
+        run: cargo test --release
+      - name: cargo build --release
+        working-directory: rust/dns_parser
+        run: cargo build --release --locked
+      - name: Verify artefacts
+        run: |
+          test -f rust/dns_parser/target/release/libcitadel_dns_parser.a \
+            || { echo "::error::static lib not produced"; exit 1; }
+          test -f rust/dns_parser/target/release/libcitadel_dns_parser.so \
+            || { echo "::error::cdylib not produced"; exit 1; }
+          ls -la rust/dns_parser/target/release/libcitadel_dns_parser.*
+      - name: Upload Rust artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-libs
+          path: |
+            rust/dns_parser/target/release/libcitadel_dns_parser.a
+            rust/dns_parser/target/release/libcitadel_dns_parser.so
+          retention-days: 7
+
+  # ===========================================================================
+  # C FPGA driver
+  # ===========================================================================
+  c:
+    name: c fpga driver
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential valgrind
+      - name: Build C library
+        working-directory: c/fpga_vdf
+        run: |
+          CFLAGS="-O2 -std=c11 -Wall -Wextra -Wpedantic -fPIC -Werror"
+          gcc $CFLAGS -c fpga_vdf.c -o fpga_vdf.o
+          gcc $CFLAGS -c montgomery.c -o montgomery.o
+          ar rcs libcitadel_fpga.a fpga_vdf.o montgomery.o
+          gcc -shared -fPIC fpga_vdf.o montgomery.o -o libcitadel_fpga.so
+          test -f libcitadel_fpga.a
+          test -f libcitadel_fpga.so
+      - name: Valgrind (no leaks in evaluate/verify cycle)
+        working-directory: c/fpga_vdf
+        run: |
+          # Link the test harness against the object files
+          gcc -O2 -std=c11 -o test_harness test_harness.c \
+            -L. -lcitadel_fpga
+          valgrind --error-exitcode=1 --leak-check=full \
+            --errors-for-leak-kinds=definite \
+            ./test_harness
+      - name: Upload C artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: c-libs
+          path: |
+            c/fpga_vdf/libcitadel_fpga.a
+            c/fpga_vdf/libcitadel_fpga.so
+          retention-days: 7
+
+  # ===========================================================================
+  # Go resolver (needs rust + c artefacts for the cgo build)
+  # ===========================================================================
+  go:
+    name: go resolver
+    runs-on: ubuntu-22.04
+    needs: [rust, c]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.21"
+          cache-dependency-path: go/citadel-doh/go.sum
+      - name: Download Rust + C artefacts
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-libs
+          path: rust/dns_parser/target/release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: c-libs
+          path: c/fpga_vdf/
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev
+      - name: go vet (pure mode)
+        working-directory: go/citadel-doh
+        run: go vet ./...
+      - name: go test (pure-Go parser)
+        working-directory: go/citadel-doh
+        run: go test -v -race ./...
+      - name: go test (Rust + C via cgo)
+        working-directory: go/citadel-doh
+        env:
+          CGO_ENABLED: "1"
+          CGO_LDFLAGS: "-L${{ github.workspace }}/rust/dns_parser/target/release -L${{ github.workspace }}/c/fpga_vdf"
+        run: |
+          go test -v -tags "citadel_parser citadel_vdf" ./...
+      - name: go build (production tags)
+        working-directory: go/citadel-doh
+        env:
+          CGO_ENABLED: "1"
+          CGO_LDFLAGS: "-L${{ github.workspace }}/rust/dns_parser/target/release -L${{ github.workspace }}/c/fpga_vdf"
+        run: |
+          go build -tags "citadel_parser citadel_vdf" \
+            -ldflags "-s -w -X main.Version=${{ github.sha }}" \
+            -o /tmp/citadel-doh ./cmd/citadel-doh
+          /tmp/citadel-doh --version
+
+  # ===========================================================================
+  # Cross-validation (Rust ↔ Python, C ↔ Python)
+  # ===========================================================================
+  cross-validate:
+    name: cross-language validation
+    runs-on: ubuntu-22.04
+    needs: [python, rust, c]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Download Rust + C artefacts
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-libs
+          path: rust/dns_parser/target/release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: c-libs
+          path: c/fpga_vdf/
+      - name: Install Python
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Rust ↔ Python parser equivalence
+        env:
+          CITADEL_RUST_LIB: ${{ github.workspace }}/rust/dns_parser/target/release/libcitadel_dns_parser.so
+        run: |
+          pytest tests/test_rust_parser.py -v \
+            --junitxml=cross-rust.xml
+      - name: C ↔ Python VDF equivalence
+        env:
+          CITADEL_C_LIB: ${{ github.workspace }}/c/fpga_vdf/libcitadel_fpga.so
+        run: |
+          pytest tests/test_fpga_vdf.py -v \
+            --junitxml=cross-c.xml
+      - name: Upload cross-validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-validation
+          path: |
+            cross-rust.xml
+            cross-c.xml
+          retention-days: 14
+
+  # ===========================================================================
+  # Benchmark job — unchanged from previous revision
+  # ===========================================================================
+  bench:
+    name: benchmark + attack simulation
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    needs: [python]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+      - name: Generate dataset (small)
+        run: |
+          python - <<'EOF'
+          import yaml
+          from pathlib import Path
+          cfg = yaml.safe_load(open("config/simulation_config.yaml"))
+          cfg["dataset"]["total_samples"] = 400
+          for fam in cfg["dga_families"]:
+              if fam["name"] == "adaptive_adversarial":
+                  fam["evasion_head_start"] = 40
+          if "replay_injection" in cfg["attack_scenarios"]:
+              cfg["attack_scenarios"]["replay_injection"]["n_attempts"] = 100
+          Path("config/simulation_ci.yaml").write_text(yaml.safe_dump(cfg))
+          EOF
+          python datasets/generate_toy_dataset.py \
+            --config config/simulation_ci.yaml \
+            --output datasets_ci --seed 42
+      - name: Quick benchmark
+        run: |
+          python experiments/run_benchmark.py \
+            --config config/simulation_ci.yaml \
+            --dataset-dir datasets_ci --output-dir results \
+            --quick --seed 42
+      - name: Attack simulation
+        run: |
+          python experiments/attack_simulation.py \
+            --config config/simulation_ci.yaml \
+            --dataset-dir datasets_ci --output-dir results \
+            --quick --seed 42 --scenarios A,B,D,E
+      - name: Hardware simulation
+        run: |
+          python experiments/hardware_simulation.py \
+            --config config/hardware_config.yaml --output-dir results --quick
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/
+          retention-days: 14
+
+  # ===========================================================================
+  # Docs check — unchanged
+  # ===========================================================================
+  docs:
+    name: docs check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install linkchecker
+        run: pip install linkchecker==10.4.0
+      - name: Verify internal links
+        run: |
+          linkchecker --no-warnings --check-extern=false \
+            docs/ README.md || {
+              echo "::error::Broken internal links";
+              exit 1;
+            }
+      - name: Verify every doc referenced from README
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          readme = Path("README.md").read_text(encoding="utf-8")
+          missing = [str(d) for d in Path("docs").glob("*.md") if d.name not in readme]
+          if missing:
+              print("Docs not referenced from README:")
+              for m in missing:
+                  print(f"  {m}")
+              exit(1)
+          print("All docs referenced.")
+          EOF
